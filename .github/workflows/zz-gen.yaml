@@ -1,0 +1,278 @@
+name: Fork gen + managed database suspend evidence
+
+# Fork-only helper for stubbi/paperclip-operator#141. Not part of any PR.
+# gen:     regenerate code/CRDs/chart CRDs/API docs, upload the diff, run the
+#          focused tests and lint.
+# control: the new tests with the builder/controller logic reverted to the base
+#          commit (API field kept) - they must fail.
+# render:  render objects for instances without the new field at the base
+#          commit and at this branch; they must be identical.
+# repro:   kind, base vs branch operator, suspended Instance, manual scale.
+# e2e:     the new e2e spec (plus the boot spec it builds on), branch and base.
+on:
+  push:
+    branches: ['gen/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.27.4'
+  BASE_SHA: ae8de9fd15414bb142cfd0f06266c00a50abde84
+  # The pull request before the autoscaling fix.
+  PREV_SHA: cd9ab6bff9c75714c17eecc5d13b8ad9bb404794
+
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Regenerate
+        run: |
+          make generate manifests sync-chart-crds api-docs
+          make fmt
+          git status --short
+          git diff > gen.patch
+          wc -l gen.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen-patch
+          path: gen.patch
+      - name: Unit tests (resources)
+        run: go test ./internal/resources/ -count=1 -v -run 'Database|SuspendPolicy|WorkloadReplicas|Suspended|Autoscaled' 2>&1 | tail -80; exit "${PIPESTATUS[0]}"
+        shell: bash
+      - name: Controller tests (envtest)
+        shell: bash
+        run: |
+          make setup-envtest
+          export KUBEBUILDER_ASSETS="$(bin/setup-envtest use "$(go list -m -f '{{ .Version }}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')" --bin-dir "$PWD/bin" -p path)"
+          go test ./internal/controller/ -count=1 -v -ginkgo.v 2>&1 | tee envtest.log | tail -150
+          rc=${PIPESTATUS[0]}
+          grep -E '^\s*(\[It\]|Managed database suspend policy|•|Ran )' envtest.log | tail -60 || true
+          exit "$rc"
+      - name: e2e package compiles
+        run: go vet ./test/e2e/
+      - name: Lint
+        run: make lint
+
+  control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Revert the logic to the base commit, keep the API field and the tests
+        run: |
+          make manifests generate
+          git checkout "$BASE_SHA" -- internal/resources/database.go internal/controller/instance_controller.go
+          git status --short
+      - name: Run the new tests (they must fail)
+        shell: bash
+        run: |
+          make setup-envtest
+          export KUBEBUILDER_ASSETS="$(bin/setup-envtest use "$(go list -m -f '{{ .Version }}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')" --bin-dir "$PWD/bin" -p path)"
+          set +e
+          go test ./internal/resources/ -count=1 -v -run 'DatabaseReplicasSuspendPolicy|SuspendPolicy|StandalonePVC|IgnoresOtherModes' > unit.log 2>&1
+          go test ./internal/controller/ -count=1 -v -ginkgo.v -ginkgo.focus 'Managed database suspend policy' > envtest.log 2>&1
+          set -e
+          {
+            echo '### control: logic reverted to base'
+            echo '```'
+            grep -E '^(--- (PASS|FAIL)|=== RUN|ok|FAIL)' unit.log | grep -v '=== RUN' || true
+            grep -E '\[FAIL\]|\[It\]|Ran [0-9]+ of|Passed|Failed' envtest.log | tail -40 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p out && cp unit.log envtest.log out/
+          # Expected: the stop/hold tests fail, the unchanged-behavior tests pass.
+          grep -q -- '--- FAIL: TestDatabaseReplicasSuspendPolicy' unit.log
+          grep -q -- '--- FAIL: TestDatabaseStatefulSetSuspendPolicyOnlyChangesReplicas' unit.log
+          grep -q -- '--- PASS: TestSuspendPolicyLeavesOtherObjectsUnchanged' unit.log
+          grep -q 'stops the database while suspended' envtest.log
+          grep -E '\[FAIL\].*stops the database while suspended' envtest.log
+          grep -E '\[FAIL\].*holds a Deployment server workload' envtest.log
+          grep -E '\[FAIL\].*stops the database when spec.database.mode is defaulted' envtest.log
+      - name: Controller of the previous PR head (the autoscaling specs must fail, nothing else)
+        shell: bash
+        run: |
+          git checkout "$PREV_SHA" -- internal/controller/instance_controller.go
+          git checkout HEAD -- internal/resources/database.go
+          export KUBEBUILDER_ASSETS="$(bin/setup-envtest use "$(go list -m -f '{{ .Version }}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')" --bin-dir "$PWD/bin" -p path)"
+          set +e
+          go test ./internal/controller/ -count=1 -v -ginkgo.v -ginkgo.no-color -ginkgo.focus 'Managed database suspend policy' > out/envtest-prev.log 2>&1
+          set -e
+          {
+            echo '### control: controller of the previous PR head'
+            echo '```'
+            sed -n '/Summarizing/,$p' out/envtest-prev.log | grep -E '\[FAIL\]|Ran |Passed'
+            grep -E '^Ran |Passed' out/envtest-prev.log
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(sed -n '/Summarizing/,$p' out/envtest-prev.log | grep -c '\[FAIL\]')" = 4
+          test "$(sed -n '/Summarizing/,$p' out/envtest-prev.log | grep '\[FAIL\]' | grep -c 'brings an autoscaled server back above zero')" = 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: control
+          path: out/
+
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Render both trees
+        run: |
+          git worktree add /tmp/base "$BASE_SHA"
+          for t in base branch; do
+            dir="$PWD"
+            if [ "$t" = base ]; then dir=/tmp/base; fi
+            cp .github/zz/render_dump_test.go.txt "$dir/internal/resources/zz_render_dump_test.go"
+            mkdir -p "/tmp/render/$t"
+            (cd "$dir" && RENDER_DUMP_DIR="/tmp/render/$t" go test ./internal/resources/ -run '^TestZZRenderDump$' -count=1 -v)
+          done
+      - name: Compare
+        shell: bash
+        run: |
+          mkdir -p render-out
+          cp -r /tmp/render render-out/
+          ls /tmp/render/branch | wc -l | tee render-out/count.txt
+          if diff -ru /tmp/render/base /tmp/render/branch > render-out/render.diff; then
+            echo "RESULT: all $(cat render-out/count.txt) shapes identical (base vs branch)" | tee render-out/summary.txt
+          else
+            echo "RESULT: DIFFERENCES" | tee render-out/summary.txt
+            head -100 render-out/render.diff
+            exit 1
+          fi
+          cat render-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render
+          path: render-out/
+
+  repro:
+    name: repro ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, fix]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Prepare the tree under test
+        run: |
+          if [ "${{ matrix.variant }}" = base ]; then
+            git worktree add /tmp/tree "$BASE_SHA"
+            echo "TREE=/tmp/tree" >> "$GITHUB_ENV"
+          else
+            echo "TREE=$PWD" >> "$GITHUB_ENV"
+          fi
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: repro
+      - name: Build, load and deploy the operator
+        run: |
+          cd "$TREE"
+          docker build -t example.com/paperclip-operator:repro .
+          kind load docker-image example.com/paperclip-operator:repro --name repro
+          make install
+          make deploy IMG=example.com/paperclip-operator:repro
+          kubectl wait --for=condition=available --timeout=180s deployment/paperclip-operator-controller-manager -n paperclip-operator-system
+          kubectl version
+      - name: Scenario
+        run: bash .github/zz/repro.sh "${{ matrix.variant }}" out
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### repro ${{ matrix.variant }}"; echo '```'; cat out/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          kubectl -n paperclip-operator-system logs deploy/paperclip-operator-controller-manager --tail=300 > out/operator.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repro-${{ matrix.variant }}
+          path: out/
+
+  e2e:
+    name: e2e ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fix, prev, base]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Prepare the tree under test
+        run: |
+          if [ "${{ matrix.variant }}" = base ]; then
+            git worktree add /tmp/tree "$BASE_SHA"
+            cp test/e2e/e2e_test.go /tmp/tree/test/e2e/e2e_test.go
+            # The base CRD has no suspendPolicy: patch only spec.suspended, which
+            # is the reproduction from the issue.
+            sed -i 's/,"database":{"managed":{"suspendPolicy":"scale-to-zero"}}//' /tmp/tree/test/e2e/e2e_test.go
+            grep -n '"suspended":true' /tmp/tree/test/e2e/e2e_test.go
+            echo "TREE=/tmp/tree" >> "$GITHUB_ENV"
+          else
+            if [ "${{ matrix.variant }}" = prev ]; then
+              git checkout "$PREV_SHA" -- internal/controller/instance_controller.go
+            fi
+            echo "TREE=$PWD" >> "$GITHUB_ENV"
+          fi
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - name: Run the boot spec and the suspend spec
+        shell: bash
+        run: |
+          cd "$TREE"
+          make setup-test-e2e
+          set +e
+          KIND_CLUSTER=paperclip-operator-test-e2e go test ./test/e2e/ -v -count=1 -timeout 45m -ginkgo.v \
+            -ginkgo.focus 'boots a managed-DB authenticated instance to Ready|stops the managed database while suspended' 2>&1 | tee "$GITHUB_WORKSPACE/e2e.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "$rc" > "$GITHUB_WORKSPACE/e2e.rc"
+          echo "e2e exit code: $rc"
+      - name: Result
+        if: always()
+        shell: bash
+        run: |
+          rc="$(cat e2e.rc)"
+          {
+            echo "### e2e ${{ matrix.variant }} (exit $rc)"
+            echo '```'
+            grep -E '^\s*STEP:|\[FAIL\]|Ran [0-9]+ of|Passed|Failed|before the managed database|database pod|Expected|to equal' e2e.log | grep -v 'running: ' | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ matrix.variant }}" = fix ]; then test "$rc" = 0; else test "$rc" != 0; fi
+          if [ "${{ matrix.variant }}" = prev ]; then grep -q 'resuming with autoscaling' e2e.log; grep -q 'app StatefulSet was not scaled up after resume' e2e.log; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ matrix.variant }}
+          path: e2e.log

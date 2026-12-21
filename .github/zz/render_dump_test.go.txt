@@ -1,0 +1,79 @@
+package resources
+
+// Fork-only evidence helper, never part of a pull request. It renders every
+// object the operator builds that could depend on the database mode or on
+// spec.suspended, for instances that do NOT set the new suspend policy, and
+// writes them as JSON. The workflow runs it on the base commit and on the
+// branch and diffs the output.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	paperclipv1alpha1 "github.com/paperclipinc/paperclip-operator/api/v1alpha1"
+)
+
+func TestZZRenderDump(t *testing.T) {
+	dir := os.Getenv("RENDER_DUMP_DIR")
+	if dir == "" {
+		t.Skip("RENDER_DUMP_DIR not set")
+	}
+	for _, mode := range []string{"managed", "", "embedded", "external"} {
+		for _, suspended := range []bool{false, true} {
+			for _, workload := range []string{"StatefulSet", "Deployment"} {
+				inst := &paperclipv1alpha1.Instance{
+					ObjectMeta: metav1.ObjectMeta{Name: "render", Namespace: "ns"},
+					Spec: paperclipv1alpha1.InstanceSpec{
+						Image:     paperclipv1alpha1.ImageSpec{Repository: "ghcr.io/paperclipai/paperclip", Tag: "v1.0.0"},
+						Suspended: suspended,
+						Workload:  workload,
+						Database: paperclipv1alpha1.DatabaseSpec{
+							Mode: mode,
+							Managed: paperclipv1alpha1.ManagedDatabaseSpec{
+								StorageSize: resource.MustParse("1Gi"),
+							},
+						},
+						Backup: &paperclipv1alpha1.BackupSpec{
+							Schedule: "0 3 * * *",
+							S3:       &paperclipv1alpha1.BackupS3Spec{Bucket: "backups"},
+						},
+					},
+				}
+				if mode == "external" {
+					inst.Spec.Database.ExternalURL = "postgres://user:pass@db.example.com:5432/paperclip"
+				}
+				if workload == "Deployment" {
+					inst.Spec.Storage.Persistence.Enabled = Ptr(false)
+				}
+				objs := map[string]any{
+					"statefulset":          BuildStatefulSet(inst, nil),
+					"deployment":           BuildDeployment(inst, nil),
+					"db-statefulset":       BuildDatabaseStatefulSet(inst),
+					"db-service":           BuildDatabaseService(inst),
+					"db-pvc":               BuildDatabasePVC(inst),
+					"db-networkpolicy":     BuildDatabaseNetworkPolicy(inst),
+					"networkpolicy":        BuildNetworkPolicy(inst),
+					"backup-cronjob":       BuildBackupCronJob(inst),
+					"data-pvc":             BuildPersistentVolumeClaim(inst),
+					"workload-replicas":    WorkloadReplicas(inst),
+				}
+				name := "mode=" + mode + ",suspended=" + map[bool]string{true: "true", false: "false"}[suspended] + ",workload=" + workload
+				if mode == "" {
+					name = "mode=unset" + name[len("mode="):]
+				}
+				b, err := json.MarshalIndent(objs, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, name+".json"), b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
