@@ -20,8 +20,8 @@ permissions:
 env:
   GO_VERSION: '1.27.4'
   BASE_SHA: ae8de9fd15414bb142cfd0f06266c00a50abde84
-  # The pull request before the autoscaling fix.
-  PREV_SHA: cd9ab6bff9c75714c17eecc5d13b8ad9bb404794
+  # The pull request before the stop was recorded on the StatefulSet.
+  PREV_SHA: 0d8775a8b2597be4137d855707217b361fd458db
 
 jobs:
   gen:
@@ -74,6 +74,8 @@ jobs:
         run: |
           make manifests generate
           git checkout "$BASE_SHA" -- internal/resources/database.go internal/controller/instance_controller.go
+          # The specs name this constant; the older controllers do not have it.
+          printf 'package controller\n\nconst AnnotationDatabaseStopped = "paperclip.inc/database-stopped"\n' > internal/controller/zz_const.go
           git status --short
       - name: Run the new tests (they must fail)
         shell: bash
@@ -100,7 +102,7 @@ jobs:
           grep -E '\[FAIL\].*stops the database while suspended' envtest.log
           grep -E '\[FAIL\].*holds a Deployment server workload' envtest.log
           grep -E '\[FAIL\].*stops the database when spec.database.mode is defaulted' envtest.log
-      - name: Controller of the previous PR head (the autoscaling specs must fail, nothing else)
+      - name: Controller of the previous PR head (the seven new specs must fail, nothing else)
         shell: bash
         run: |
           git checkout "$PREV_SHA" -- internal/controller/instance_controller.go
@@ -116,8 +118,10 @@ jobs:
             grep -E '^Ran |Passed' out/envtest-prev.log
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$(sed -n '/Summarizing/,$p' out/envtest-prev.log | grep -c '\[FAIL\]')" = 4
-          test "$(sed -n '/Summarizing/,$p' out/envtest-prev.log | grep '\[FAIL\]' | grep -c 'brings an autoscaled server back above zero')" = 4
+          f() { sed -n '/Summarizing/,$p' out/envtest-prev.log | grep '\[FAIL\]'; }
+          test "$(f | wc -l)" = 7
+          test "$(f | grep -c 'starts the database first when the suspend was not saved in the status')" = 6
+          test "$(f | grep -c 'does not take a database pod that is still shutting down for a ready one')" = 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -171,7 +175,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, fix]
+        variant: [fix]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -219,7 +223,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [fix, prev, base]
+        variant: [fix]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -276,3 +280,51 @@ jobs:
         with:
           name: e2e-${{ matrix.variant }}
           path: e2e.log
+
+  crash:
+    name: crash ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [prev, fix]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Prepare the tree under test
+        run: |
+          if [ "${{ matrix.variant }}" = prev ]; then
+            git worktree add /tmp/tree "$PREV_SHA"
+            echo "TREE=/tmp/tree" >> "$GITHUB_ENV"
+          else
+            echo "TREE=$PWD" >> "$GITHUB_ENV"
+          fi
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: crash
+      - name: Build, load and deploy the operator
+        run: |
+          cd "$TREE"
+          git rev-parse HEAD
+          docker build -t example.com/paperclip-operator:crash .
+          kind load docker-image example.com/paperclip-operator:crash --name crash
+          make install
+          make deploy IMG=example.com/paperclip-operator:crash
+          kubectl wait --for=condition=available --timeout=180s deployment/paperclip-operator-controller-manager -n paperclip-operator-system
+      - name: Scenario
+        run: bash .github/zz/crash.sh "${{ matrix.variant }}" out
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### crash ${{ matrix.variant }}"; echo '```'; cat out/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          kubectl -n paperclip-operator-system logs deploy/paperclip-operator-controller-manager --tail=400 > out/operator.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crash-${{ matrix.variant }}
+          path: out/
